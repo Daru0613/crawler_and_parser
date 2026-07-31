@@ -26,6 +26,7 @@ from .artifact_api import (
 from .cache import KeywordCache
 from .detector import detect_sensitive_info
 from .models import PageRecord
+from .search_sites import DEFAULT_SEARCH_SITE, normalize_search_site
 
 
 EventCallback = Callable[[str, dict], None]
@@ -58,7 +59,10 @@ class SearchBlocked(RuntimeError):
 
 
 # Google 검색 주소를 사용하기 쉬운 Claude 주소로 바꾼다.
-def normalize_public_url(href: str) -> str | None:
+def normalize_public_url(
+    href: str,
+    site_scope: str = DEFAULT_SEARCH_SITE,
+) -> str | None:
     if not href:
         return None
     initial = urlparse(href)
@@ -67,10 +71,29 @@ def normalize_public_url(href: str) -> str | None:
     ):
         href = parse_qs(initial.query).get("q", [""])[0]
     href = unquote(href)
-    try:
-        return canonical_public_url(href)
-    except InvalidArtifactUrl:
+    scope = normalize_search_site(site_scope)
+    if scope.casefold() == DEFAULT_SEARCH_SITE.casefold():
+        try:
+            return canonical_public_url(href)
+        except InvalidArtifactUrl:
+            return None
+
+    parsed = urlparse(href)
+    scope_parsed = urlparse(f"https://{scope}")
+    hostname = (parsed.hostname or "").lower()
+    scope_hostname = (scope_parsed.hostname or "").lower()
+    scope_path = scope_parsed.path.rstrip("/")
+    if (
+        parsed.scheme.lower() not in {"http", "https"}
+        or not hostname
+        or not (hostname == scope_hostname or hostname.endswith(f".{scope_hostname}"))
+        or (scope_path and not parsed.path.startswith(f"{scope_path}/") and parsed.path != scope_path)
+    ):
         return None
+    port = f":{parsed.port}" if parsed.port else ""
+    path = parsed.path or "/"
+    query = f"?{parsed.query}" if parsed.query else ""
+    return f"{parsed.scheme.lower()}://{hostname}{port}{path}{query}"
 
 
 # 화면에 로봇 확인이나 차단 문구가 있는지 확인한다.
@@ -105,14 +128,18 @@ def _next_google_url(soup: BeautifulSoup, current_start: int) -> str | None:
 
 
 # Google 검색 결과에서 Claude 주소와 다음 페이지를 찾는다.
-def parse_google_results(html: str, current_start: int = 0) -> tuple[list[str], str | None]:
+def parse_google_results(
+    html: str,
+    current_start: int = 0,
+    site_scope: str = DEFAULT_SEARCH_SITE,
+) -> tuple[list[str], str | None]:
     if _is_block_page(html):
         raise SearchBlocked("사용자 확인이 필요한 검색 페이지입니다.")
     soup = BeautifulSoup(html, "html.parser")
     links: list[str] = []
     seen: set[str] = set()
     for anchor in soup.select("a[href]"):
-        normalized = normalize_public_url(anchor.get("href", ""))
+        normalized = normalize_public_url(anchor.get("href", ""), site_scope)
         if normalized and normalized not in seen:
             seen.add(normalized)
             links.append(normalized)
@@ -148,15 +175,18 @@ class ClaudePublicCrawler:
         reset_cache: bool = False,
         retry_failures: bool = False,
         min_text_length: int = 100,
+        site_scope: str = DEFAULT_SEARCH_SITE,
     ) -> None:
         self.keyword = keyword.strip()
+        self.site_scope = normalize_search_site(site_scope)
+        self.is_claude_site = self.site_scope.casefold() == DEFAULT_SEARCH_SITE.casefold()
         self.delay_seconds = max(1.0, delay_seconds)
         self.max_pages = max(1, min(max_pages, 100))
         self.page_timeout = max(10, page_timeout)
         self.callback = callback or (lambda _event, _payload: None)
         self.stop_event = stop_event or threading.Event()
         self.profile_dir = Path(profile_dir or Path(__file__).resolve().parents[1] / ".chrome-profile")
-        self.cache = KeywordCache(self.keyword, cache_dir)
+        self.cache = KeywordCache(f"site:{self.site_scope} {self.keyword}", cache_dir)
         self.reset_cache = reset_cache
         self.retry_failures = retry_failures
         self.min_text_length = max(1, min_text_length)
@@ -321,15 +351,18 @@ class ClaudePublicCrawler:
 
     # Google 검색 페이지를 돌며 새 Claude 주소를 저장한다.
     def discover_links(self, driver: webdriver.Chrome) -> list[str]:
+        expected_source = (
+            "published_artifacts_api" if self.is_claude_site else "rendered_web_page"
+        )
         if self.cache.search_completed:
             self._emit("status", message="이 키워드는 검색 마지막 페이지까지 캐시되어 있습니다.")
             self._emit("search_complete", count=len(self.cache.links), new_count=0)
-            return self.cache.targets(self.retry_failures)
+            return self.cache.targets(self.retry_failures, expected_source)
 
         seen = set(self.cache.links)
         initial_count = len(seen)
         encoded_query = quote_plus(
-            f'site:claude.ai/public/artifacts "{self.keyword}"'
+            f'site:{self.site_scope} "{self.keyword}"'
         )
         start = self.cache.next_start
         next_url: str | None = (
@@ -359,7 +392,10 @@ class ClaudePublicCrawler:
 
             page_urls: list[str] = []
             for anchor in driver.find_elements(By.CSS_SELECTOR, "a[href]"):
-                normalized = normalize_public_url(anchor.get_attribute("href") or "")
+                normalized = normalize_public_url(
+                    anchor.get_attribute("href") or "",
+                    self.site_scope,
+                )
                 if normalized and normalized not in page_urls:
                     page_urls.append(normalized)
             new_count = self.cache.add_links(page_urls)
@@ -406,7 +442,7 @@ class ClaudePublicCrawler:
             count=len(self.cache.links),
             new_count=len(self.cache.links) - initial_count,
         )
-        return self.cache.targets(self.retry_failures)
+        return self.cache.targets(self.retry_failures, expected_source)
 
     # Claude 글 하나를 받아 민감정보를 검사한다.
     def _collect_one(
@@ -434,12 +470,45 @@ class ClaudePublicCrawler:
             record.error = str(exc)
         return record
 
+    # 일반 사이트는 Chrome에 렌더링된 화면의 제목과 본문을 수집한다.
+    def _collect_web_page(self, driver: webdriver.Chrome, url: str) -> PageRecord:
+        record = PageRecord(url=url, source="rendered_web_page")
+        record.collected_at = datetime.now().astimezone().isoformat(timespec="seconds")
+        try:
+            self._open(driver, url)
+            self._wait_for_human_verification(
+                driver,
+                urlparse(url).hostname or "웹사이트",
+            )
+            text, _html = self._page_material(driver)
+            record.title = driver.title.strip()
+            record.text = text
+            record.cleaned_text = text
+            if len(text) < self.min_text_length:
+                record.status = "failed"
+                record.error = (
+                    f"{self.min_text_length}자 이상의 렌더링된 본문을 찾지 못했습니다."
+                )
+            else:
+                record.status = "success"
+                record.findings = detect_sensitive_info(text)
+        except TimeoutException:
+            record.status = "failed"
+            record.error = "페이지 로딩 시간이 초과되었습니다."
+        except WebDriverException as exc:
+            record.status = "failed"
+            record.error = f"페이지 수집 오류: {exc}"
+        return record
+
     # 검색부터 수집과 저장까지 전체 작업을 실행한다.
     def run(self) -> list[PageRecord]:
         if not self.keyword:
             raise ValueError("검색 키워드가 비어 있습니다.")
         records: list[PageRecord] = []
         driver: webdriver.Chrome | None = None
+        expected_source = (
+            "published_artifacts_api" if self.is_claude_site else "rendered_web_page"
+        )
         try:
             if self.reset_cache:
                 self.cache.reset()
@@ -454,8 +523,12 @@ class ClaudePublicCrawler:
                 self._emit(
                     "status",
                     message=(
-                        "검색 링크 캐시가 완료되어 Chrome을 열지 않고 "
-                        "공개 JSON API 수집을 시작합니다."
+                        "검색 링크 캐시가 완료되어 "
+                        + (
+                            "공개 JSON API 수집을 시작합니다."
+                            if self.is_claude_site
+                            else "저장된 링크의 웹페이지를 Chrome으로 수집합니다."
+                        )
                     ),
                 )
                 self._emit(
@@ -463,37 +536,60 @@ class ClaudePublicCrawler:
                     count=len(self.cache.links),
                     new_count=0,
                 )
-                links = self.cache.targets(self.retry_failures)
+                links = self.cache.targets(self.retry_failures, expected_source)
             else:
                 self._emit("status", message="Google 검색용 Chrome을 시작하는 중…")
                 driver = self._new_driver()
                 links = self.discover_links(driver)
-                try:
-                    driver.quit()
-                except WebDriverException:
-                    pass
-                driver = None
+                if self.is_claude_site:
+                    try:
+                        driver.quit()
+                    except WebDriverException:
+                        pass
+                    driver = None
             if not links:
                 records = self.cache.ordered_records()
                 self._emit("complete", records=records, cancelled=False)
                 return records
 
-            self._emit("phase", name="collect", total=len(links))
-            client = PublishedArtifactClient(
-                timeout=20.0,
-                max_attempts=3,
-                stop_event=self.stop_event,
+            self._emit(
+                "phase",
+                name="collect",
+                total=len(links),
+                source=expected_source,
             )
+            client = (
+                PublishedArtifactClient(
+                    timeout=20.0,
+                    max_attempts=3,
+                    stop_event=self.stop_event,
+                )
+                if self.is_claude_site
+                else None
+            )
+            if not self.is_claude_site and driver is None:
+                self._emit("status", message="웹페이지 수집용 Chrome을 시작하는 중…")
+                driver = self._new_driver()
+            if not self.is_claude_site:
+                assert driver is not None
             for index, url in enumerate(links, start=1):
                 self._check_cancelled()
                 self._emit(
                     "status",
                     message=(
-                        "Claude 공개 JSON API 수집·분석 중 "
-                        f"({index}/{len(links)})"
+                        (
+                            "Claude 공개 JSON API 수집·분석 중 "
+                            if self.is_claude_site
+                            else f"{self.site_scope} 웹페이지 수집·분석 중 "
+                        )
+                        + f"({index}/{len(links)})"
                     ),
                 )
-                record = self._collect_one(client, url)
+                record = (
+                    self._collect_one(client, url)
+                    if client is not None
+                    else self._collect_web_page(driver, url)
+                )
                 records.append(record)
                 self.cache.save_record(record)
                 self._emit(

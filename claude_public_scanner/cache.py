@@ -128,15 +128,19 @@ class KeywordCache:
         self.save()
 
     # 새로 수집하거나 다시 시도할 주소만 고른다.
-    def targets(self, retry_failures: bool = False) -> list[str]:
+    def targets(
+        self,
+        retry_failures: bool = False,
+        expected_source: str = "published_artifacts_api",
+    ) -> list[str]:
         records = self.records
         targets: list[str] = []
         for url in self.links:
             record = records.get(url)
             if record is None:
                 targets.append(url)
-            elif record.source != "published_artifacts_api":
-                # 예전 방식의 결과는 새 API 방식으로 다시 받는다.
+            elif record.source != expected_source:
+                # 수집 방식이 달라진 예전 결과는 현재 방식으로 다시 받는다.
                 targets.append(url)
             elif retry_failures and record.status in {"blocked", "failed"}:
                 targets.append(url)

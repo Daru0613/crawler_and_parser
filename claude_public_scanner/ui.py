@@ -8,19 +8,24 @@ import threading
 import tkinter as tk
 import webbrowser
 from pathlib import Path
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
 
 from .crawler import ClaudePublicCrawler
 from .exporter import export_findings_csv, export_json
 from .models import PageRecord
 from .parser import ParserInputError, ParserResult, analyze_json_file
+from .search_sites import (
+    DEFAULT_SEARCH_SITE,
+    SearchSiteStore,
+    normalize_search_site,
+)
 
 
 class ScannerApp(tk.Tk):
     # 프로그램 창에서 사용할 값들을 준비한다.
     def __init__(self) -> None:
         super().__init__()
-        self.title("Claude 공개링크 민감정보 스캐너")
+        self.title("공개 링크 민감정보 스캐너")
         self.geometry("1100x760")
         self.minsize(900, 650)
 
@@ -31,8 +36,12 @@ class ScannerApp(tk.Tk):
         self.records: list[PageRecord] = []
         self.parser_records: list[PageRecord] = []
         self.last_keyword = ""
+        self.last_site_scope = DEFAULT_SEARCH_SITE
         self.last_parser_path: Path | None = None
 
+        self.site_store = SearchSiteStore()
+        self.search_sites = self.site_store.load()
+        self.site_scope_var = tk.StringVar(value=DEFAULT_SEARCH_SITE)
         self.keyword_var = tk.StringVar()
         self.delay_var = tk.DoubleVar(value=2.5)
         self.max_pages_var = tk.IntVar(value=2)
@@ -74,16 +83,28 @@ class ScannerApp(tk.Tk):
 
         ttk.Label(
             root,
-            text="Claude 공개 아티팩트 크롤러",
+            text="공개 웹페이지 크롤러",
             font=("", 17, "bold"),
         ).grid(row=0, column=0, columnspan=4, sticky="w", pady=(0, 16))
-        ttk.Label(
-            root,
-            text='Google 검색: site:claude.ai/public/artifacts "',
-        ).grid(row=1, column=0, sticky="w")
-        keyword_entry = ttk.Entry(root, textvariable=self.keyword_var)
-        keyword_entry.grid(row=1, column=1, sticky="ew", padx=6)
-        ttk.Label(root, text='"').grid(row=1, column=2, sticky="w")
+        search_row = ttk.Frame(root)
+        search_row.grid(row=1, column=0, columnspan=4, sticky="ew")
+        search_row.columnconfigure(3, weight=1)
+        ttk.Label(search_row, text="Google 검색: site:").grid(
+            row=0, column=0, sticky="w"
+        )
+        self.site_menu_button = ttk.Menubutton(
+            search_row,
+            textvariable=self.site_scope_var,
+            width=24,
+        )
+        self.site_menu_button.grid(row=0, column=1, sticky="w", padx=(0, 6))
+        self.site_menu = tk.Menu(self.site_menu_button, tearoff=False)
+        self.site_menu_button.configure(menu=self.site_menu)
+        self._rebuild_site_menu()
+        ttk.Label(search_row, text='"').grid(row=0, column=2, sticky="w")
+        keyword_entry = ttk.Entry(search_row, textvariable=self.keyword_var)
+        keyword_entry.grid(row=0, column=3, sticky="ew", padx=6)
+        ttk.Label(search_row, text='"').grid(row=0, column=4, sticky="w")
         keyword_entry.focus_set()
         keyword_entry.bind("<Return>", lambda _event: self._start())
 
@@ -195,6 +216,58 @@ class ScannerApp(tk.Tk):
             foreground="#444",
         ).grid(row=8, column=0, columnspan=4, sticky="ew", pady=(10, 0))
 
+    # 저장된 검색 대상과 검색어 추가 명령을 드롭다운에 표시한다.
+    def _rebuild_site_menu(self) -> None:
+        self.site_menu.delete(0, "end")
+        for site in self.search_sites:
+            self.site_menu.add_radiobutton(
+                label=site,
+                value=site,
+                variable=self.site_scope_var,
+            )
+        self.site_menu.add_separator()
+        self.site_menu.add_command(
+            label="＋ 검색어 추가…",
+            command=self._add_search_site,
+        )
+
+    # 팝업에서 새 site 검색 대상을 받아 다음 실행에도 보이도록 저장한다.
+    def _add_search_site(self) -> None:
+        value = simpledialog.askstring(
+            "검색어 추가",
+            "추가할 검색 대상을 입력해 주세요.\n예: site:lovable.app",
+            parent=self,
+        )
+        if value is None:
+            return
+        try:
+            site = normalize_search_site(value)
+        except ValueError as exc:
+            messagebox.showwarning("검색 대상 확인", str(exc), parent=self)
+            return
+        existing = next(
+            (
+                item
+                for item in self.search_sites
+                if item.casefold() == site.casefold()
+            ),
+            None,
+        )
+        if existing is None:
+            self.search_sites.append(site)
+            try:
+                self.site_store.save(self.search_sites)
+            except OSError as exc:
+                self.search_sites.pop()
+                messagebox.showerror(
+                    "저장 실패",
+                    f"검색 대상을 저장하지 못했습니다.\n{exc}",
+                    parent=self,
+                )
+                return
+            self._rebuild_site_menu()
+        self.site_scope_var.set(existing or site)
+
     # JSON 분석과 CSV 저장에 필요한 파서 화면을 만든다.
     def _build_parser_tab(self, parent: ttk.Frame) -> None:
         root = ttk.Frame(parent, padding=18)
@@ -258,8 +331,12 @@ class ScannerApp(tk.Tk):
         columns = (
             "title",
             "url",
+            "category",
             "label",
+            "legal",
             "masked",
+            "severity",
+            "status",
             "confidence",
             "line",
         )
@@ -271,16 +348,24 @@ class ScannerApp(tk.Tk):
         headings = {
             "title": "제목",
             "url": "원문 링크",
+            "category": "노출 카테고리",
             "label": "탐지 유형",
+            "legal": "법적 분류",
             "masked": "마스킹 값",
+            "severity": "심각도",
+            "status": "판정 상태",
             "confidence": "신뢰도",
             "line": "줄",
         }
         widths = {
             "title": 220,
             "url": 330,
+            "category": 110,
             "label": 145,
+            "legal": 155,
             "masked": 155,
+            "severity": 65,
+            "status": 95,
             "confidence": 70,
             "line": 55,
         }
@@ -330,6 +415,7 @@ class ScannerApp(tk.Tk):
     # 입력값을 확인하고 수집을 시작한다.
     def _start(self) -> None:
         keyword = self.keyword_var.get().strip()
+        site_scope = self.site_scope_var.get().strip()
         if not keyword:
             messagebox.showwarning("입력 필요", "검색 키워드를 입력해 주세요.")
             return
@@ -349,12 +435,13 @@ class ScannerApp(tk.Tk):
         reset_cache = bool(self.fresh_search_var.get())
         if reset_cache and not messagebox.askyesno(
             "캐시 초기화 확인",
-            f'"{keyword}" 키워드의 저장된 링크와 수집 본문을 삭제하고 처음부터 검색할까요?',
+            f'site:{site_scope} "{keyword}"의 저장된 링크와 수집 본문을 삭제하고 처음부터 검색할까요?',
         ):
             return
 
         self.records = []
         self.last_keyword = keyword
+        self.last_site_scope = site_scope
         self.stop_event.clear()
         self.start_button.configure(state="disabled")
         self.stop_button.configure(state="normal")
@@ -364,8 +451,8 @@ class ScannerApp(tk.Tk):
         self.count_var.set("발견 0개 · 수집 0개 · 탐지 0건")
         mode = "처음부터" if reset_cache else "캐시에서 이어서"
         self._append_log(
-            f'수집 시작: site:claude.ai/public/artifacts "{keyword}" · '
-            f"{mode} · 최대 {max_pages}페이지 · 본문은 공개 JSON API 사용"
+            f'수집 시작: site:{site_scope} "{keyword}" · '
+            f"{mode} · 최대 {max_pages}페이지"
         )
 
         crawler = ClaudePublicCrawler(
@@ -376,6 +463,7 @@ class ScannerApp(tk.Tk):
             stop_event=self.stop_event,
             reset_cache=reset_cache,
             retry_failures=bool(self.retry_failures_var.get()),
+            site_scope=site_scope,
         )
         self.fresh_search_var.set(False)
         self.worker = threading.Thread(target=crawler.run, daemon=True)
@@ -437,6 +525,14 @@ class ScannerApp(tk.Tk):
     def _show_parser_result(self, result: ParserResult) -> None:
         self.parser_records = result.records
         self.parser_tree.delete(*self.parser_tree.get_children())
+        severity_labels = {"high": "상", "medium": "중", "low": "하"}
+        status_labels = {
+            "Confirmed": "확인됨",
+            "Previously Confirmed": "현재 비노출",
+            "Unconfirmed": "미확인",
+            "False Positive": "오탐",
+            "Duplicate": "중복",
+        }
         for record in result.records:
             for finding in record.findings:
                 self.parser_tree.insert(
@@ -445,9 +541,19 @@ class ScannerApp(tk.Tk):
                     values=(
                         record.title,
                         record.url,
+                        finding.category,
                         finding.label,
+                        finding.legal_classification,
                         finding.masked_value,
-                        finding.confidence,
+                        severity_labels.get(finding.severity, finding.severity),
+                        status_labels.get(
+                            finding.verification_status,
+                            finding.verification_status,
+                        ),
+                        severity_labels.get(
+                            finding.confidence,
+                            finding.confidence,
+                        ),
                         finding.line,
                     ),
                 )
@@ -509,16 +615,22 @@ class ScannerApp(tk.Tk):
                     )
                 elif event == "phase" and payload.get("name") == "collect":
                     total = int(payload["total"])
+                    source = str(payload.get("source", "published_artifacts_api"))
                     self.progress.stop()
                     self.progress.configure(
                         mode="determinate",
                         maximum=max(total, 1),
                         value=0,
                     )
-                    self._append_log(
-                        f"Chrome 검색 종료 · 공개 JSON API로 "
-                        f"{total}개 아티팩트 수집 시작"
-                    )
+                    if source == "published_artifacts_api":
+                        self._append_log(
+                            f"Chrome 검색 종료 · 공개 JSON API로 "
+                            f"{total}개 아티팩트 수집 시작"
+                        )
+                    else:
+                        self._append_log(
+                            f"Chrome 검색 종료 · {total}개 웹페이지 수집 시작"
+                        )
                 elif event == "collected":
                     record = payload["record"]
                     self.records.append(record)
@@ -595,7 +707,12 @@ class ScannerApp(tk.Tk):
             "_",
             self.last_keyword,
         )[:40] or "result"
-        return f"claude_public_{safe_keyword}.{extension}"
+        safe_site = re.sub(
+            r'[<>:"/\\|?*]+',
+            "_",
+            self.last_site_scope,
+        )[:30] or "site"
+        return f"{safe_site}_{safe_keyword}.{extension}"
 
     # 수집 결과를 JSON 파일로 저장한다.
     def _save_json(self) -> None:
@@ -606,7 +723,12 @@ class ScannerApp(tk.Tk):
             filetypes=[("JSON 파일", "*.json")],
         )
         if path:
-            export_json(path, self.last_keyword, self.records)
+            export_json(
+                path,
+                self.last_keyword,
+                self.records,
+                site_scope=self.last_site_scope,
+            )
             self.status_var.set(f"JSON 저장 완료: {Path(path).name}")
 
     # 분석 결과를 CSV 파일로 저장한다.

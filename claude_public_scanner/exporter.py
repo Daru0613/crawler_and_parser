@@ -18,22 +18,33 @@ PARSER_CSV_FIELDS = (
     "collected_at",
     "finding_category",
     "finding_label",
+    "legal_classification",
+    "severity",
+    "severity_reason",
+    "verification_status",
     "detected_value",
-    "masked_value",
     "confidence",
+    "detection_confidence",
+    "risk_factors",
     "line",
     "start",
     "end",
     "original_context",
-    "context",
 )
 
 
 # 수집 결과를 한글이 깨지지 않는 JSON으로 저장한다.
-def export_json(path: str | Path, keyword: str, records: list[PageRecord]) -> None:
+def export_json(
+    path: str | Path,
+    keyword: str,
+    records: list[PageRecord],
+    site_scope: str = "claude.ai/public",
+) -> None:
     payload = {
         "schema_version": "2.0",
         "keyword": keyword,
+        "site_scope": site_scope,
+        "google_query": f'site:{site_scope} "{keyword}"',
         "exported_at": datetime.now().astimezone().isoformat(timespec="seconds"),
         "summary": {
             "page_count": len(records),
@@ -73,13 +84,17 @@ def export_findings_csv(path: str | Path, records: list[PageRecord]) -> None:
                         "collected_at": record.collected_at,
                         "finding_category": finding.category,
                         "finding_label": finding.label,
+                        "legal_classification": finding.legal_classification,
+                        "severity": finding.severity,
+                        "severity_reason": finding.severity_reason,
+                        "verification_status": finding.verification_status,
                         "detected_value": detected_value,
-                        "masked_value": finding.masked_value,
                         "confidence": finding.confidence,
+                        "detection_confidence": finding.detection_confidence,
+                        "risk_factors": ", ".join(finding.risk_factors),
                         "line": finding.line,
                         "start": finding.start,
                         "end": finding.end,
                         "original_context": original_context,
-                        "context": finding.context,
                     }
                 )

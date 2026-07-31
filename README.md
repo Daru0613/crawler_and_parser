@@ -77,11 +77,13 @@ py -3 -m venv .venv
 
 | 구분 | 주요 기준 |
 |---|---|
-| 개인정보 | 이메일, 한국 전화번호, 주민·외국인등록번호 |
+| 개인정보 | 이메일, 한국 전화번호, 이름 문맥, 주소·GPS 위치 |
+| 고유식별정보 | 주민·외국인등록번호, 여권번호, 운전면허번호 |
+| 민감정보 | 의료·건강, 사상·신념, 노조·정당, 유전·범죄·생체·인종정보 |
 | 금융정보 | 계좌번호, 신용카드, IBAN |
-| 인증정보 | API 키, JWT, Bearer 토큰, 비밀번호 |
+| 인증정보 | API 키, JWT, Bearer 토큰, 비밀번호, 암호화폐 시드 문구 |
 | 개발 비밀정보 | DB 접속 비밀번호, PEM 개인키 |
-| 기타 | Bitcoin·Ethereum 지갑, IPv4 주소 |
+| 기타 | 사내 기밀·전용자료, Bitcoin·Ethereum 지갑, IPv4 주소 |
 
 지원 API 키:
 
@@ -94,11 +96,23 @@ Anthropic, OpenAI, AWS, GitHub, Google, Slack, Stripe, SendGrid
 - 주민번호·카드·IBAN 체크섬 검증
 - 계좌번호는 `계좌`, `입금`, `은행`, `예금주` 같은 문맥 요구
 - 암호화폐 주소는 `지갑`, `wallet`, `bitcoin`, `ethereum` 같은 문맥 요구
-- 예시·샘플·더미·테스트 문맥 제외
+- 예시·샘플·더미·테스트 문맥은 `False Positive(오탐)` 상태로 분리
 - 반복 문자와 대표적인 순차 문자열 제외
 
-이름은 단독 탐지하지 않습니다. `예금주 김푸른` 같은 이름은 계좌번호의 주변
-문맥으로 CSV에 포함됩니다.
+이름은 일반 단어에서 추측하지 않고 `성명:`, `환자명:`, `예금주:`처럼 명시된
+문맥에서만 탐지합니다.
+
+심각도는 `high(상)`, `medium(중)`, `low(하)`로 저장됩니다.
+
+- 주민번호·고유식별정보·카드번호·인증정보·의료정보: 상
+- 주소, 계좌번호, 이름과 연락처의 결합: 중
+- 이메일·전화·이름 단독: 하
+- 미성년자·아동 문맥: 기존 심각도에서 한 단계 상향
+
+자동 파서 결과의 판정 상태는 직접 확인 전이므로 `Unconfirmed(미확인)`,
+검증 신뢰도는 `low(낮음)`로 시작합니다. 같은 유형과 값이 다른 문서에서
+반복되면 `Duplicate(중복)`로 표시합니다. 정규식 자체의 확실성은
+`detection_confidence`에 별도로 저장합니다.
 
 ## 저장 파일
 
@@ -121,15 +135,18 @@ Anthropic, OpenAI, AWS, GitHub, Google, Slack, Stripe, SendGrid
 |---|---|
 | `title`, `url` | 글 제목과 Claude 원문 링크 |
 | `finding_label` | 탐지 유형 |
+| `legal_classification` | 개인정보·민감정보·고유식별정보 등 법적 분류 |
+| `severity`, `severity_reason` | 심각도와 선정 근거 |
+| `verification_status` | 미확인·오탐·중복 등 판정 상태 |
 | `detected_value` | 탐지된 원문 값 |
-| `masked_value` | 마스킹 값 |
 | `original_context` | 원문 주변 문맥 |
-| `context` | 마스킹된 주변 문맥 |
-| `confidence` | 신뢰도 |
+| `confidence` | 직접 확인·독립 검증 기준의 신뢰도 |
+| `detection_confidence` | 정규식·체크섬 탐지 자체의 확실성 |
+| `risk_factors` | 복합 식별, 미성년자 등 가중 요인 |
 | `line`, `start`, `end` | 본문 내 위치 |
 
 `detected_value`와 `original_context`에는 계좌번호, 이메일, 토큰, 예금주 이름 등
-원문 정보가 그대로 들어갑니다.
+원문 정보가 그대로 들어가므로 CSV를 외부에 공유할 때 주의해야 합니다.
 
 ## 캐시 폴더
 

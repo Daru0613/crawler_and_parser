@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -89,6 +90,22 @@ def analyze_json_file(path: str | Path) -> ParserResult:
         else:
             record.findings = []
         records.append(record)
+
+    # 같은 유형과 값이 여러 문서에서 반복되면 수동 검토용 중복 상태로 표시한다.
+    seen_values: set[tuple[str, str]] = set()
+    for record in records:
+        for finding in record.findings:
+            if finding.verification_status == "False Positive":
+                continue
+            raw_value = record.text[finding.start : finding.end]
+            fingerprint = (
+                finding.category,
+                re.sub(r"[\s-]+", "", raw_value).casefold(),
+            )
+            if fingerprint in seen_values:
+                finding.verification_status = "Duplicate"
+            else:
+                seen_values.add(fingerprint)
 
     return ParserResult(
         records=records,

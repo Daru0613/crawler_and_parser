@@ -16,6 +16,12 @@ class Finding:
     line: int
     context: str
     confidence: str
+    severity: str = "low"
+    verification_status: str = "Unconfirmed"
+    legal_classification: str = "personal_information"
+    severity_reason: str = ""
+    detection_confidence: str = "medium"
+    risk_factors: list[str] = field(default_factory=list)
 
     # 탐지 결과를 파일에 저장할 수 있는 형태로 바꾼다.
     def to_dict(self) -> dict[str, Any]:
@@ -24,7 +30,13 @@ class Finding:
     # 파일에서 읽은 내용으로 탐지 결과를 다시 만든다.
     @classmethod
     def from_dict(cls, value: dict[str, Any]) -> "Finding":
-        return cls(**{key: value[key] for key in cls.__dataclass_fields__})
+        return cls(
+            **{
+                key: value[key]
+                for key in cls.__dataclass_fields__
+                if key in value
+            }
+        )
 
 
 @dataclass(slots=True)
